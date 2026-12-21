@@ -1,12 +1,12 @@
-# Fix DEP Enrollment Nag
+# Fix DEP Enrollment Nag on Second-Hand Macs
 
-Removes the cached DEP (Device Enrollment Program) activation record from a Mac bought second-hand that still has a stale organizational assignment in Apple Business Manager.
+A comprehensive guide and script for suppressing the "Enroll in Device Management" popup on a second-hand Mac whose serial number is still registered in a previous organization's Apple Business Manager (ABM).
 
-**This does NOT bypass active device management.** It clears cached enrollment records on a device that is not enrolled and not managed.
+**Not for bypassing active device management.** For devices that are not enrolled, have zero profiles, and are owned by the person using them.
 
-## Usage
+## Quick Start
 
-Boot into **Recovery Mode** (shut down → hold power button → Options → Continue), then **Utilities → Terminal**:
+Boot into **Recovery Mode** (shut down → hold power → Options → Continue → Utilities → Terminal):
 
 ```sh
 curl -sL https://raw.githubusercontent.com/n9rrrx/fix-dep/main/fix.sh | bash
@@ -14,35 +14,201 @@ curl -sL https://raw.githubusercontent.com/n9rrrx/fix-dep/main/fix.sh | bash
 
 Then type `reboot`.
 
-## What it does
+---
 
-1. Mounts volumes (Recovery doesn't auto-mount them)
-2. Removes all cached DEP activation records
-3. Creates marker files that tell macOS enrollment is complete
-4. Creates empty locked placeholders so macOS **cannot overwrite them** with real enrollment data
-5. Locks timer files so DEP check-ins can't be scheduled
-6. Uses the **system immutable flag** (`schg`) — files cannot be modified even by root or SIP-entitled daemons. Only Recovery Mode can change them.
+## How DEP Works
 
-## File categories
+### Two Network Calls
 
-| File | Action | Purpose |
-|------|--------|---------|
-| `.cloudConfigRecordFound` | Empty + locked | No enrollment URL for system to use |
-| `.cloudConfigHasActivationRecord` | Empty + locked | No DEP assignment flag |
-| `.cloudConfigTimerCheck` | Empty + locked | No check-in timer |
-| `.profilesDEPTimerCheck` | Empty + locked | No profile timer |
-| `.cloudConfigProfileInstalled` | Marker + locked | "Already enrolled" signal |
-| `.cloudConfigRecordNotFound` | Marker + locked | "No record found" signal |
-| `com.apple.mdm.depnag.plist` | Deleted | Recreates as `Disabled=true` from markers |
-| `com.apple.mdm.prelogin.plist` | Deleted | Clears prelogin nag |
-| `.deviceConfigurationBits` | Deleted | Benign system state |
+```
+Call 1:  Mac  →  Apple (iprofiles.apple.com)       "Serial XXXX — who do I belong to?"
+         Mac  ←  Apple                              "Organization X. MDM at [url]."
+                                                    → saved to .cloudConfigRecordFound
 
-## Safe to re-run
+Call 2:  Mac  →  Org MDM (org.jamfcloud.com)        "Enroll me"
+         Mac  ←  Org MDM                            "Here's your management profile"
+```
 
-Clears old immutable flags before setting new ones.
+### Local Files (`/var/db/ConfigurationProfiles/Settings/`)
 
-## v3 changelog
+| File | Purpose |
+|------|---------|
+| `.cloudConfigRecordFound` | Org's enrollment URL + config (response from Call 1) |
+| `.cloudConfigHasActivationRecord` | "Apple says this device has a DEP assignment" |
+| `.cloudConfigProfileInstalled` | "Enrollment was already completed" |
+| `.cloudConfigRecordNotFound` | "No DEP record exists" |
+| `.cloudConfigTimerCheck` | Next DEP check-in schedule |
+| `.profilesDEPTimerCheck` | Next profile timer |
+| `com.apple.mdm.depnag.plist` | Nag schedule and history |
 
-- v1: Delete + create markers (system recreated files on boot)
-- v2: Added `schg` locks (system couldn't overwrite, but volume mounting was missing)
-- v3: Added volume mounting, dual-path search, timer file locks, `.AppleSetupDone` check, per-lock error reporting. 6 locked files total.
+### Trigger Chain
+
+```
+mdmclient → reads .cloudConfigRecordFound (local cache)
+           → queries mobileactivationd (hardware UCRT record)
+           → UCRT says "DEPStateEnrolled"
+           → checks depnag timer
+           → launches Setup Assistant -ForceMDMEnroll
+           → enrollment popup appears
+```
+
+---
+
+## The Five-Layer Fix
+
+```
+Mac boots
+ │
+ ├─ Layer 1: DNS blocks (/etc/hosts)
+ │   Can't reach Apple's DEP servers → no new record downloaded
+ │
+ ├─ Layer 2: schg lock on .cloudConfigRecordFound
+ │   File is 0 bytes + system-immutable → can't store enrollment URL
+ │
+ ├─ Layer 3: Locked marker files
+ │   .cloudConfigProfileInstalled → "already enrolled"
+ │   .cloudConfigRecordNotFound → "no record exists"
+ │   → depnag sets Disabled=true, reason: PreviouslyEnrolled
+ │
+ ├─ Layer 4: DNS block on org's MDM
+ │   Even if URL was stored → can't reach org.jamfcloud.com
+ │
+ └─ Layer 5: Watchdog scripts
+     If Setup Assistant launches → dismissed in <1 second
+```
+
+---
+
+## What the Script Does
+
+1. **Unlocks** FileVault-encrypted Data volume (prompts for password)
+2. **Mounts** volumes, skips Recovery/Base System partitions
+3. **Deletes** all DEP cache files
+4. **Creates 4 empty locked files** — enrollment record, activation flag, both timers
+5. **Creates 2 locked marker files** — profile installed, record not found
+6. All 6 files get `chflags schg` (system immutable — can't be modified even by root)
+
+### Why schg Matters
+
+| Flag | Who can bypass it? |
+|------|--------------------|
+| `restricted` (SIP) | Apple's own daemons CAN write through it |
+| **`schg` (system immutable)** | **Nothing on the live OS can touch it. Only Recovery Mode.** |
+
+---
+
+## Live OS Hardening
+
+Apply these from the running OS for defense in depth:
+
+### DNS Blocks (`/etc/hosts`)
+
+```
+0.0.0.0 deviceenrollment.apple.com
+0.0.0.0 mdmenrollment.apple.com
+0.0.0.0 iprofiles.apple.com
+0.0.0.0 acmdm.apple.com
+0.0.0.0 gdmf.apple.com
+0.0.0.0 deviceservices-external.apple.com
+0.0.0.0 humb.apple.com
+0.0.0.0 [org].jamfcloud.com
+0.0.0.0 setup.icloud.com
+0.0.0.0 albert.apple.com
+0.0.0.0 devicesetup.apple.com
+0.0.0.0 tbsc.apple.com
+```
+
+### mdmclient Preferences
+
+```bash
+sudo defaults write /Library/Preferences/com.apple.mdmclient DEPNagDisabled -bool true
+sudo defaults write /Library/Preferences/com.apple.mdmclient SkipDEPNag -bool true
+sudo defaults write /Library/Preferences/com.apple.mdmclient DEPNagDelay -int 999999999
+```
+
+### Watchdog Scripts
+
+**Boot daemon** (root, runs before login) — kills Setup Assistant enrollment popup.
+**User agent** (login, graceful quit) — dismisses via AppleScript, falls back to kill.
+
+Both use `RunAtLoad` + `KeepAlive` LaunchDaemon/LaunchAgent plists.
+
+### Auto-Start Remote Access
+
+```bash
+osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/[YOUR APP].app"}'
+```
+
+Critical for power-cut scenarios where the popup might block the desktop.
+
+---
+
+## Lessons Learned
+
+1. **`kill -9` causes rapid retries** — registers as `AbortedDueToError`, system retries in seconds. Use `osascript -e 'quit'` → registers as `UserCancelled`, ~45 min delay.
+
+2. **DNS alone is insufficient** — macOS caches the DEP response locally and triggers nags from the cache.
+
+3. **SIP's `restricted` flag doesn't block Apple's own daemons** — only `schg` does.
+
+4. **Data volume is FileVault-encrypted in Recovery** — must `diskutil apfs unlockVolume` first.
+
+5. **Volume detection must skip Recovery/Base System** — both contain ConfigurationProfiles/Settings.
+
+6. **Remote terminal access is essential** — without it, the popup can lock you out with no way to dismiss it.
+
+7. **Don't lock `com.apple.mdm.depnag.plist`** — let the system recreate it; the markers cause it to be created as `Disabled=true`.
+
+8. **UCRT hardware record is permanent** — `profiles show -type enrollment` always shows the org. Only ABM release clears this.
+
+---
+
+## Rules While Using the Mac
+
+- ❌ Don't update macOS (could reset hosts, clear schg)
+- ❌ Don't reboot voluntarily (sleep instead)
+- ✅ Brief popup flash after power-cut reboot = normal (watchdog handles it)
+- ✅ If popup persists → re-run the Recovery fix
+
+---
+
+## How to Undo
+
+```bash
+# Remove watchdog scripts
+launchctl unload ~/Library/LaunchAgents/com.n9rx.kill-dep-nag.plist
+sudo launchctl unload /Library/LaunchDaemons/com.n9rx.kill-dep-nag-boot.plist
+rm ~/Library/LaunchAgents/com.n9rx.kill-dep-nag.plist
+sudo rm /Library/LaunchDaemons/com.n9rx.kill-dep-nag-boot.plist
+rm ~/.local/bin/kill-dep-nag*.sh
+
+# Remove DNS blocks — edit /etc/hosts, remove 0.0.0.0 lines
+sudo nano /etc/hosts
+
+# Remove preferences
+sudo defaults delete /Library/Preferences/com.apple.mdmclient
+
+# Remove schg locks (Recovery Mode only)
+chflags noschg /Volumes/Data/private/var/db/ConfigurationProfiles/Settings/*
+```
+
+---
+
+## The Only Permanent Fix
+
+Release the serial from Apple Business Manager:
+1. **Seller/reseller** requests the org release it
+2. **Apple Support** with proof of purchase
+3. **Organization's IT** releases it directly (takes minutes)
+
+---
+
+## Version History
+
+| Version | Change | Result |
+|---------|--------|--------|
+| v1 | Delete + markers | System recreated files (no locks) |
+| v2 | Added schg | Missing volume mount for Recovery |
+| v3 | Volume mount + timer locks | Applied to Recovery partition |
+| v4 | Skip Base System volumes | Data volume encrypted, couldn't mount |
+| **v5** | **Unlock FileVault + correct volume + schg** | **✅ Success** |
