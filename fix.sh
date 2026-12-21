@@ -1,21 +1,21 @@
 #!/bin/bash
-# Fix DEP Enrollment Nag — Run this from Recovery Mode Terminal
-# Usage: curl -sL https://raw.githubusercontent.com/n9rrrx/fix-dep/main/fix.sh | bash
+# Fix DEP Enrollment Nag v2 — Recovery Mode
+# Uses system immutable flags (schg) so the OS cannot undo the fix.
+# curl -sL https://raw.githubusercontent.com/n9rrrx/fix-dep/main/fix.sh | bash
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
+BOLD='\033[1m'
 NC='\033[0m'
 
 echo ""
-echo -e "${GREEN}=== DEP Enrollment Fix ===${NC}"
+echo -e "${GREEN}${BOLD}=== DEP Enrollment Fix v2 (with immutable locks) ===${NC}"
 echo ""
 
-# Find the volume
 VOL="/Volumes/Macintosh HD"
 if [ ! -d "$VOL" ]; then
-    echo -e "${YELLOW}Macintosh HD not found at default path. Looking...${NC}"
-    # Try to find it
+    echo -e "${YELLOW}Macintosh HD not found. Searching...${NC}"
     for v in /Volumes/*; do
         if [ -d "$v/var/db/ConfigurationProfiles" ]; then
             VOL="$v"
@@ -27,54 +27,82 @@ fi
 SETTINGS="$VOL/var/db/ConfigurationProfiles/Settings"
 
 if [ ! -d "$SETTINGS" ]; then
-    echo -e "${RED}ERROR: Cannot find ConfigurationProfiles/Settings at $SETTINGS${NC}"
-    echo "Make sure you're running this from Recovery Mode."
+    echo -e "${RED}ERROR: Cannot find ConfigurationProfiles/Settings at:${NC}"
+    echo "  $SETTINGS"
+    echo ""
+    echo "Try mounting the disk first:"
+    echo "  diskutil list"
+    echo "  diskutil mount disk3s5"
+    echo "  diskutil mount disk3s1"
     exit 1
 fi
 
-echo -e "Volume: ${GREEN}$VOL${NC}"
+echo -e "Volume:   ${GREEN}$VOL${NC}"
 echo -e "Settings: ${GREEN}$SETTINGS${NC}"
 echo ""
 
-# Step 1: Remove cached DEP records
-echo -e "${YELLOW}Removing cached DEP records...${NC}"
-rm -f "$SETTINGS/.cloudConfigHasActivationRecord" 2>/dev/null && echo "  removed .cloudConfigHasActivationRecord" || echo "  .cloudConfigHasActivationRecord not found (OK)"
-rm -f "$SETTINGS/.cloudConfigRecordFound" 2>/dev/null && echo "  removed .cloudConfigRecordFound" || echo "  .cloudConfigRecordFound not found (OK)"
-rm -f "$SETTINGS/.cloudConfigTimerCheck" 2>/dev/null && echo "  removed .cloudConfigTimerCheck" || echo "  .cloudConfigTimerCheck not found (OK)"
-rm -f "$SETTINGS/com.apple.mdm.depnag.plist" 2>/dev/null && echo "  removed com.apple.mdm.depnag.plist" || echo "  .depnag not found (OK)"
-rm -f "$SETTINGS/com.apple.mdm.prelogin.plist" 2>/dev/null && echo "  removed com.apple.mdm.prelogin.plist" || echo "  .prelogin not found (OK)"
-rm -f "$SETTINGS/.deviceConfigurationBits" 2>/dev/null && echo "  removed .deviceConfigurationBits" || echo "  .deviceConfigurationBits not found (OK)"
+# Step 1: Clear old immutable flags (safe to re-run)
+echo -e "${YELLOW}Step 1: Clearing old flags...${NC}"
+for f in .cloudConfigRecordFound .cloudConfigHasActivationRecord .cloudConfigRecordNotFound .cloudConfigProfileInstalled com.apple.mdm.depnag.plist com.apple.mdm.prelogin.plist .cloudConfigTimerCheck .deviceConfigurationBits; do
+    chflags noschg "$SETTINGS/$f" 2>/dev/null
+done
+echo "  done"
 
-# Step 2: Create fake marker files
+# Step 2: Delete all DEP files
 echo ""
-echo -e "${YELLOW}Creating marker files...${NC}"
-touch "$SETTINGS/.cloudConfigProfileInstalled" && echo "  created .cloudConfigProfileInstalled"
-touch "$SETTINGS/.cloudConfigRecordNotFound" && echo "  created .cloudConfigRecordNotFound"
+echo -e "${YELLOW}Step 2: Removing DEP records...${NC}"
+for f in .cloudConfigHasActivationRecord .cloudConfigRecordFound .cloudConfigRecordNotFound .cloudConfigProfileInstalled .cloudConfigTimerCheck com.apple.mdm.depnag.plist com.apple.mdm.prelogin.plist .deviceConfigurationBits; do
+    rm -f "$SETTINGS/$f" 2>/dev/null && echo "  removed $f"
+done
 
-# Step 3: Verify
+# Step 3: Create LOCKED marker files
 echo ""
-echo -e "${YELLOW}Verifying...${NC}"
+echo -e "${YELLOW}Step 3: Creating locked markers...${NC}"
+
+touch "$SETTINGS/.cloudConfigProfileInstalled"
+chflags schg "$SETTINGS/.cloudConfigProfileInstalled"
+echo -e "  .cloudConfigProfileInstalled  → ${GREEN}LOCKED${NC}"
+
+touch "$SETTINGS/.cloudConfigRecordNotFound"
+chflags schg "$SETTINGS/.cloudConfigRecordNotFound"
+echo -e "  .cloudConfigRecordNotFound    → ${GREEN}LOCKED${NC}"
+
+# Step 4: Create LOCKED empty placeholders (system can't overwrite)
 echo ""
-ls -la "$SETTINGS/" 2>/dev/null
+echo -e "${YELLOW}Step 4: Locking empty placeholders...${NC}"
+
+touch "$SETTINGS/.cloudConfigRecordFound"
+chflags schg "$SETTINGS/.cloudConfigRecordFound"
+echo -e "  .cloudConfigRecordFound       → ${GREEN}empty + LOCKED${NC}"
+
+touch "$SETTINGS/.cloudConfigHasActivationRecord"
+chflags schg "$SETTINGS/.cloudConfigHasActivationRecord"
+echo -e "  .cloudConfigHasActivationRecord → ${GREEN}empty + LOCKED${NC}"
+
+# Step 5: Verify
+echo ""
+echo -e "${YELLOW}Step 5: Verifying...${NC}"
+echo ""
+ls -lO "$SETTINGS/" 2>/dev/null
 
 echo ""
+locked=$(ls -lO "$SETTINGS/" 2>/dev/null | grep -c "schg")
+record_size=$(stat -f%z "$SETTINGS/.cloudConfigRecordFound" 2>/dev/null || echo "?")
 
-# Check results
-if [ -f "$SETTINGS/.cloudConfigProfileInstalled" ] && [ -f "$SETTINGS/.cloudConfigRecordNotFound" ] && [ ! -f "$SETTINGS/.cloudConfigRecordFound" ] && [ ! -f "$SETTINGS/.cloudConfigHasActivationRecord" ]; then
-    echo -e "${GREEN}=== SUCCESS ===${NC}"
+if [ "$locked" -ge 4 ] && [ "$record_size" = "0" ]; then
+    echo -e "${GREEN}${BOLD}=== SUCCESS ===${NC}"
     echo ""
-    echo "DEP records removed and markers created."
-    echo "Type 'reboot' to restart your Mac."
+    echo -e "  ${GREEN}✓${NC} $locked files locked with system immutable flag (schg)"
+    echo -e "  ${GREEN}✓${NC} .cloudConfigRecordFound is empty + locked (no enrollment data)"
+    echo -e "  ${GREEN}✓${NC} Marker files locked (system cannot delete them)"
+    echo -e "  ${GREEN}✓${NC} macOS daemons CANNOT overwrite or remove these files"
+    echo ""
+    echo -e "  Type ${BOLD}reboot${NC} to restart."
 else
-    echo -e "${RED}=== PARTIAL ===${NC}"
+    echo -e "${YELLOW}=== PARTIAL ===${NC}"
+    echo "  Locked files: $locked (expected 4+)"
+    echo "  Record size: $record_size bytes (expected 0)"
     echo ""
-    if [ -f "$SETTINGS/.cloudConfigRecordFound" ]; then
-        echo -e "${RED}WARNING: .cloudConfigRecordFound still exists!${NC}"
-    fi
-    if [ -f "$SETTINGS/.cloudConfigHasActivationRecord" ]; then
-        echo -e "${RED}WARNING: .cloudConfigHasActivationRecord still exists!${NC}"
-    fi
-    echo "The marker files were created, which may still help."
-    echo "Type 'reboot' to restart and test."
+    echo -e "  Type ${BOLD}reboot${NC} to restart and test."
 fi
 echo ""

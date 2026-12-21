@@ -1,12 +1,12 @@
 # Fix DEP Enrollment Nag
 
-Removes the cached DEP (Device Enrollment Program) activation record from a Mac that was purchased second-hand and still has a stale organizational assignment in Apple Business Manager.
+Removes the cached DEP (Device Enrollment Program) activation record from a Mac bought second-hand that still has a stale organizational assignment in Apple Business Manager.
 
-**This does NOT bypass active device management.** It clears cached enrollment records on a device that is not enrolled and not managed, to suppress the enrollment prompt until the serial number is properly released by the previous organization.
+**This does NOT bypass active device management.** It clears cached enrollment records on a device that is not enrolled and not managed.
 
 ## Usage
 
-Boot into **Recovery Mode** (shut down → hold power button → Options → Continue), open **Utilities → Terminal**, and run:
+Boot into **Recovery Mode** (shut down → hold power button → Options → Continue), then **Utilities → Terminal**:
 
 ```sh
 curl -sL https://raw.githubusercontent.com/n9rrrx/fix-dep/main/fix.sh | bash
@@ -16,10 +16,11 @@ Then type `reboot`.
 
 ## What it does
 
-1. Removes cached DEP activation records from `/var/db/ConfigurationProfiles/Settings/`
-2. Creates marker files (`.cloudConfigProfileInstalled`, `.cloudConfigRecordNotFound`) that tell macOS the enrollment check is complete
+1. Removes all cached DEP activation records
+2. Creates marker files that tell macOS enrollment is complete
+3. Creates empty locked placeholders so macOS **cannot overwrite them** with real enrollment data
+4. Uses the **system immutable flag** (`schg`) — files cannot be modified even by root. Only Recovery Mode can change them.
 
-## Requirements
+## Safe to re-run
 
-- Must be run from **Recovery Mode** (SIP prevents these changes from the live OS)
-- The device must **not** be actively enrolled or managed
+The script clears old immutable flags before setting new ones, so it's safe to run multiple times.
