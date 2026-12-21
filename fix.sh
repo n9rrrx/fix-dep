@@ -1,7 +1,7 @@
 #!/bin/bash
-# Fix DEP Enrollment Nag v3 — Recovery Mode
-# Merges volume mounting from heshhm/fix-dep with schg immutable locks.
-# Safe to re-run. Only for devices that are NOT actively enrolled/managed.
+# Fix DEP Enrollment Nag v4 — Recovery Mode
+# Correctly targets the DATA volume (not Recovery/Base System).
+# Uses system immutable flags (schg) so the OS cannot undo the fix.
 #
 # curl -sL https://raw.githubusercontent.com/n9rrrx/fix-dep/main/fix.sh | bash
 
@@ -14,46 +14,93 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 echo ""
-echo -e "${GREEN}${BOLD}=== DEP Enrollment Fix v3 ===${NC}"
-echo -e "${GREEN}${BOLD}=== (volume mount + immutable locks) ===${NC}"
+echo -e "${GREEN}${BOLD}=== DEP Enrollment Fix v4 ===${NC}"
+echo -e "${GREEN}${BOLD}=== (correct volume + immutable locks) ===${NC}"
 echo ""
 
-# ── Step 0: Mount volumes (they may not be mounted in Recovery) ──────────
+# ── Step 0: Mount volumes ──────────────────────────────────────────────
 echo -e "${YELLOW}Step 0: Mounting volumes...${NC}"
-for name in "Macintosh HD" "Macintosh HD - Data" "Data"; do
+# Mount the Data volume (this is where ConfigurationProfiles actually lives)
+for name in "Data" "Macintosh HD - Data" "Macintosh HD"; do
     diskutil mount "$name" 2>/dev/null && echo "  mounted: $name" || true
+done
+# Also try mounting by disk identifier (Data is usually disk3s5)
+for disk in disk3s5 disk3s1 disk2s5 disk2s1; do
+    diskutil mount "$disk" 2>/dev/null && echo "  mounted: $disk" || true
 done
 echo "  done"
 echo ""
 
-# ── Find the Settings directory ──────────────────────────────────────────
+# ── Find the Settings directory on the DATA volume ─────────────────────
+# CRITICAL: Skip Recovery, Base System, Preboot, VM, Update volumes.
+# The Data volume has the real ConfigurationProfiles we need to modify.
 SETTINGS=""
-# Search common volume names and both var/db and private/var/db paths
-for vol in "/Volumes/Macintosh HD" "/Volumes/Data" "/Volumes/Macintosh HD - Data" /Volumes/*; do
+SKIP_PATTERN="Base System|Recovery|Preboot|VM$|Update$|xarts|iSCPreboot|Hardware"
+
+# Check known Data volume paths FIRST
+for vol in "/Volumes/Data" "/Volumes/Macintosh HD - Data"; do
     [ -d "$vol" ] || continue
-    for sub in "var/db/ConfigurationProfiles/Settings" "private/var/db/ConfigurationProfiles/Settings"; do
+    for sub in "private/var/db/ConfigurationProfiles/Settings" "var/db/ConfigurationProfiles/Settings"; do
         candidate="$vol/$sub"
         if [ -d "$candidate" ]; then
             SETTINGS="$candidate"
+            echo -e "  Found on Data volume: ${GREEN}$candidate${NC}"
             break 2
         fi
     done
 done
 
+# If not found, search other volumes but SKIP system/recovery ones
 if [ -z "$SETTINGS" ]; then
-    echo -e "${RED}ERROR: Cannot find ConfigurationProfiles/Settings on any volume.${NC}"
+    for vol in /Volumes/*; do
+        [ -d "$vol" ] || continue
+        # Skip Recovery, Base System, and other non-data volumes
+        volname=$(basename "$vol")
+        if echo "$volname" | grep -qE "$SKIP_PATTERN"; then
+            echo -e "  Skipping: $volname (not a data volume)"
+            continue
+        fi
+        for sub in "private/var/db/ConfigurationProfiles/Settings" "var/db/ConfigurationProfiles/Settings"; do
+            candidate="$vol/$sub"
+            if [ -d "$candidate" ]; then
+                SETTINGS="$candidate"
+                echo -e "  Found on: ${GREEN}$candidate${NC}"
+                break 2
+            fi
+        done
+    done
+fi
+
+if [ -z "$SETTINGS" ]; then
+    echo -e "${RED}ERROR: Cannot find ConfigurationProfiles/Settings on any data volume.${NC}"
     echo ""
-    echo "  Run these commands manually, then re-run this script:"
+    echo "  Available volumes:"
+    ls -d /Volumes/*/ 2>/dev/null | sed 's/^/    /'
+    echo ""
+    echo "  Try mounting your data volume manually:"
     echo "    diskutil list"
-    echo "    diskutil mount <your system volume identifier>"
+    echo "    diskutil mount diskXsY   (the Data or Macintosh HD - Data volume)"
+    echo "  Then re-run this script."
     exit 1
 fi
 
-echo -e "Settings: ${GREEN}$SETTINGS${NC}"
+echo ""
+echo -e "Settings: ${GREEN}${BOLD}$SETTINGS${NC}"
+
+# Safety check: warn if this looks like a Recovery/Base System volume
+if echo "$SETTINGS" | grep -qiE "Base System|Recovery"; then
+    echo -e "${RED}${BOLD}WARNING: This path looks like the Recovery volume, NOT your data volume!${NC}"
+    echo -e "${RED}The fix would be applied to the wrong disk. Aborting.${NC}"
+    echo ""
+    echo "  Mount your Data volume and try again:"
+    echo "    diskutil list"
+    echo "    diskutil mount diskXsY"
+    exit 1
+fi
 echo ""
 
-# ── All target files ─────────────────────────────────────────────────────
-# Category A — must exist as EMPTY + LOCKED (prevents system writing real data)
+# ── File categories ────────────────────────────────────────────────────
+# Category A — EMPTY + LOCKED (prevents system writing real data)
 LOCK_EMPTY=(
     .cloudConfigRecordFound
     .cloudConfigHasActivationRecord
@@ -61,15 +108,13 @@ LOCK_EMPTY=(
     .profilesDEPTimerCheck
 )
 
-# Category B — must exist as MARKER + LOCKED (tells system "already handled")
+# Category B — MARKER + LOCKED (tells system "already handled")
 LOCK_MARKER=(
     .cloudConfigProfileInstalled
     .cloudConfigRecordNotFound
 )
 
-# Category C — delete only; let the system recreate harmlessly
-# (depnag.plist will be recreated as Disabled=true thanks to the markers,
-#  deviceConfigBits is benign system state — locking either empty risks crashes)
+# Category C — DELETE ONLY (system recreates harmlessly)
 DELETE_ONLY=(
     com.apple.mdm.depnag.plist
     com.apple.mdm.prelogin.plist
@@ -78,14 +123,14 @@ DELETE_ONLY=(
 
 ALL_FILES=("${LOCK_EMPTY[@]}" "${LOCK_MARKER[@]}" "${DELETE_ONLY[@]}")
 
-# ── Step 1: Clear old immutable flags (makes re-runs safe) ───────────────
+# ── Step 1: Clear old immutable flags ──────────────────────────────────
 echo -e "${YELLOW}Step 1: Clearing old schg flags...${NC}"
 for f in "${ALL_FILES[@]}"; do
     chflags noschg "$SETTINGS/$f" 2>/dev/null || true
 done
 echo "  done"
 
-# ── Step 2: Delete everything ────────────────────────────────────────────
+# ── Step 2: Delete everything ──────────────────────────────────────────
 echo ""
 echo -e "${YELLOW}Step 2: Removing all DEP records...${NC}"
 for f in "${ALL_FILES[@]}"; do
@@ -94,7 +139,7 @@ for f in "${ALL_FILES[@]}"; do
     fi
 done
 
-# ── Step 3: Create locked empty placeholders (Category A) ────────────────
+# ── Step 3: Create locked empty placeholders ───────────────────────────
 echo ""
 echo -e "${YELLOW}Step 3: Creating locked empty placeholders...${NC}"
 fail=0
@@ -103,12 +148,12 @@ for f in "${LOCK_EMPTY[@]}"; do
     if chflags schg "$SETTINGS/$f"; then
         echo -e "  $f → ${GREEN}empty + LOCKED${NC}"
     else
-        echo -e "  $f → ${RED}LOCK FAILED${NC}"
+        echo -e "  $f → ${RED}LOCK FAILED (are you in Recovery?)${NC}"
         fail=1
     fi
 done
 
-# ── Step 4: Create locked marker files (Category B) ─────────────────────
+# ── Step 4: Create locked marker files ─────────────────────────────────
 echo ""
 echo -e "${YELLOW}Step 4: Creating locked marker files...${NC}"
 for f in "${LOCK_MARKER[@]}"; do
@@ -121,16 +166,15 @@ for f in "${LOCK_MARKER[@]}"; do
     fi
 done
 
-# ── Step 5: Ensure .AppleSetupDone exists (skips Setup Assistant) ────────
+# ── Step 5: Ensure .AppleSetupDone exists ──────────────────────────────
 echo ""
 echo -e "${YELLOW}Step 5: Checking .AppleSetupDone...${NC}"
-# Find the Data volume for /var/db/.AppleSetupDone
 for vol in "/Volumes/Data" "/Volumes/Macintosh HD - Data" "/Volumes/Macintosh HD"; do
     for sub in "private/var/db" "var/db"; do
         asd="$vol/$sub/.AppleSetupDone"
         if [ -d "$(dirname "$asd")" ]; then
             if [ -f "$asd" ]; then
-                echo "  .AppleSetupDone already exists at $asd"
+                echo "  already exists at $asd"
             else
                 touch "$asd" && echo "  created $asd" || true
             fi
@@ -139,21 +183,20 @@ for vol in "/Volumes/Data" "/Volumes/Macintosh HD - Data" "/Volumes/Macintosh HD
     done
 done
 
-# ── Step 6: Verify ──────────────────────────────────────────────────────
+# ── Step 6: Verify ────────────────────────────────────────────────────
 echo ""
 echo -e "${YELLOW}Step 6: Verifying...${NC}"
 echo ""
 ls -lO "$SETTINGS/" 2>/dev/null
-echo ""
 
+echo ""
 locked=$(ls -lO "$SETTINGS/" 2>/dev/null | grep -c "schg" || echo 0)
 record_size=$(stat -f%z "$SETTINGS/.cloudConfigRecordFound" 2>/dev/null || echo "?")
-has_profile_installed=$([ -f "$SETTINGS/.cloudConfigProfileInstalled" ] && echo "yes" || echo "no")
-has_record_not_found=$([ -f "$SETTINGS/.cloudConfigRecordNotFound" ] && echo "yes" || echo "no")
+has_pi=$([ -f "$SETTINGS/.cloudConfigProfileInstalled" ] && echo "yes" || echo "no")
+has_rnf=$([ -f "$SETTINGS/.cloudConfigRecordNotFound" ] && echo "yes" || echo "no")
+expected=$(( ${#LOCK_EMPTY[@]} + ${#LOCK_MARKER[@]} ))
 
-expected_locked=$(( ${#LOCK_EMPTY[@]} + ${#LOCK_MARKER[@]} ))
-
-if [ "$locked" -ge "$expected_locked" ] && [ "$record_size" = "0" ] && [ "$has_profile_installed" = "yes" ] && [ "$has_record_not_found" = "yes" ] && [ "$fail" -eq 0 ]; then
+if [ "$locked" -ge "$expected" ] && [ "$record_size" = "0" ] && [ "$has_pi" = "yes" ] && [ "$has_rnf" = "yes" ] && [ "$fail" -eq 0 ]; then
     echo -e "${GREEN}${BOLD}=== SUCCESS ===${NC}"
     echo ""
     echo -e "  ${GREEN}✓${NC} $locked files locked with system immutable flag (schg)"
@@ -163,18 +206,18 @@ if [ "$locked" -ge "$expected_locked" ] && [ "$record_size" = "0" ] && [ "$has_p
     echo -e "  ${GREEN}✓${NC} Timer files locked empty (no check-in schedule)"
     echo -e "  ${GREEN}✓${NC} depnag/prelogin deleted (will recreate as Disabled=true)"
     echo ""
+    echo -e "  ${BOLD}Volume: $(echo "$SETTINGS" | sed 's|/private/var.*||;s|/var.*||')${NC}"
     echo -e "  macOS daemons ${BOLD}CANNOT${NC} overwrite or remove locked files."
-    echo -e "  Only running this script again from Recovery can change them."
     echo ""
     echo -e "  Type ${BOLD}reboot${NC} to restart your Mac."
 else
     echo -e "${YELLOW}${BOLD}=== PARTIAL ===${NC}"
     echo ""
-    echo "  Locked files: $locked (expected $expected_locked)"
+    echo "  Locked files: $locked (expected $expected)"
     echo "  Record size: $record_size bytes (expected 0)"
-    echo "  ProfileInstalled marker: $has_profile_installed"
-    echo "  RecordNotFound marker: $has_record_not_found"
-    [ "$fail" -ne 0 ] && echo -e "  ${RED}Some chflags schg calls failed — are you in Recovery Mode?${NC}"
+    echo "  ProfileInstalled: $has_pi"
+    echo "  RecordNotFound: $has_rnf"
+    [ "$fail" -ne 0 ] && echo -e "  ${RED}Some locks failed — are you in Recovery Mode?${NC}"
     echo ""
     echo -e "  Type ${BOLD}reboot${NC} to restart and test."
 fi
