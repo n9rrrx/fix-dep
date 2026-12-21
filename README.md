@@ -150,9 +150,27 @@ ssh youruser@192.168.1.x
 pkill -f 'Setup Assistant.*ForceMDMEnroll'
 ```
 
-T3 Code gives you Claude (which can diagnose and fix problems, not just kill processes). Cloudflare Tunnel lets you SSH from outside your local network.
+T3 Code gives you Claude (which can diagnose and fix problems, not just kill processes).
 
-The setup script enables SSH, adds T3 to login items, and shows how to configure Cloudflare if installed.
+The setup script enables SSH and adds T3 to login items. Cloudflare Tunnel is an optional add-on (see below).
+
+> **Important:** If T3 Code uses `cloudflared` internally (you'll see it in `ps aux`), that's T3's own tunnel — not yours. You don't control it, and it goes down when T3 goes down. For independent Cloudflare SSH access, you need to set up your own tunnel with `cloudflare-ssh.sh`.
+
+### Optional: Cloudflare Tunnel (SSH from anywhere)
+
+If you need SSH access from outside your local network (phone on mobile data, another location), set up your own Cloudflare Tunnel:
+
+```bash
+./cloudflare-ssh.sh
+```
+
+**Requirements:** a free Cloudflare account + a domain on Cloudflare. The script walks you through authentication, tunnel creation, DNS routing, and installing it as a boot service. Once set up, you can SSH from anywhere:
+
+```bash
+ssh -o ProxyCommand='cloudflared access ssh --hostname ssh.yourdomain.com' youruser@ssh.yourdomain.com
+```
+
+This is completely optional. SSH on local WiFi + T3 is sufficient for most situations.
 
 ---
 
