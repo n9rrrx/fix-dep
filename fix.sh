@@ -14,20 +14,48 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 echo ""
-echo -e "${GREEN}${BOLD}=== DEP Enrollment Fix v4 ===${NC}"
-echo -e "${GREEN}${BOLD}=== (correct volume + immutable locks) ===${NC}"
+echo -e "${GREEN}${BOLD}=== DEP Enrollment Fix v5 ===${NC}"
+echo -e "${GREEN}${BOLD}=== (unlock + correct volume + immutable locks) ===${NC}"
 echo ""
 
-# ── Step 0: Mount volumes ──────────────────────────────────────────────
-echo -e "${YELLOW}Step 0: Mounting volumes...${NC}"
-# Mount the Data volume (this is where ConfigurationProfiles actually lives)
+# ── Step 0: Unlock and mount the Data volume ──────────────────────────
+echo -e "${YELLOW}Step 0: Unlocking and mounting volumes...${NC}"
+echo ""
+
+# The Data volume is likely FileVault-encrypted. Try to unlock it first.
+# diskutil apfs unlockVolume will prompt for the passphrase interactively.
+DATA_UNLOCKED=0
+for disk in disk3s5 disk2s5 disk3s1; do
+    # Check if this disk exists and is locked
+    if diskutil info "$disk" 2>/dev/null | grep -q "FileVault"; then
+        echo -e "  ${YELLOW}Volume $disk is FileVault-encrypted. Unlocking...${NC}"
+        echo -e "  ${BOLD}Enter your Mac login password when prompted:${NC}"
+        echo ""
+        if diskutil apfs unlockVolume "$disk"; then
+            echo ""
+            echo -e "  ${GREEN}✓ Unlocked $disk${NC}"
+            DATA_UNLOCKED=1
+            break
+        else
+            echo -e "  ${RED}Failed to unlock $disk — trying next...${NC}"
+        fi
+    fi
+done
+
+# If nothing needed unlocking, try regular mounts
+if [ "$DATA_UNLOCKED" -eq 0 ]; then
+    echo "  No FileVault volumes found to unlock (or already unlocked)"
+fi
+
+# Now mount the volumes
 for name in "Data" "Macintosh HD - Data" "Macintosh HD"; do
     diskutil mount "$name" 2>/dev/null && echo "  mounted: $name" || true
 done
-# Also try mounting by disk identifier (Data is usually disk3s5)
+# Also try by disk identifier
 for disk in disk3s5 disk3s1 disk2s5 disk2s1; do
     diskutil mount "$disk" 2>/dev/null && echo "  mounted: $disk" || true
 done
+echo ""
 echo "  done"
 echo ""
 
