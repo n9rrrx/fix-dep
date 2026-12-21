@@ -133,13 +133,26 @@ sudo defaults write /Library/Preferences/com.apple.mdmclient DEPNagDelay -int 99
 
 Both use `RunAtLoad` + `KeepAlive` LaunchDaemon/LaunchAgent plists.
 
-### Auto-Start Remote Access
+### Remote Access (3 Layers)
+
+The enrollment popup can block the desktop entirely. Without remote terminal access, you're locked out. The setup script installs three layers:
+
+| Layer | When it starts | What it gives you | Needs internet? |
+|-------|---------------|-------------------|-----------------|
+| **SSH** | Boot (before login) | Full root terminal | Local network only |
+| **T3 Code** | Login (after desktop) | Claude AI + terminal | Yes (their relay) |
+| **Cloudflare Tunnel** | Login (optional) | SSH from anywhere | Yes |
+
+**SSH is the critical one.** It starts at boot as a system daemon — before login, before any app, before the enrollment popup can block anything. Even if the popup covers the entire screen, SSH is accepting connections. Connect from your phone with any SSH app (Termius, Prompt) and kill the popup:
 
 ```bash
-osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/[YOUR APP].app"}'
+ssh youruser@192.168.1.x
+pkill -f 'Setup Assistant.*ForceMDMEnroll'
 ```
 
-Critical for power-cut scenarios where the popup might block the desktop.
+T3 Code gives you Claude (which can diagnose and fix problems, not just kill processes). Cloudflare Tunnel lets you SSH from outside your local network.
+
+The setup script enables SSH, adds T3 to login items, and shows how to configure Cloudflare if installed.
 
 ---
 

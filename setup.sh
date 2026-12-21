@@ -128,10 +128,34 @@ sudo -u "$REAL_USER" launchctl load -w "$AGENT_DIR/com.n9rx.kill-dep-nag.plist" 
 echo -e "  ${GREEN}✓${NC} User agent installed and loaded"
 echo ""
 
-# ── Step 6: Auto-start remote access app ──────────────────────────────
-echo -e "${YELLOW}Step 6: Remote access auto-start...${NC}"
+# ── Step 6: SSH (Primary remote access — runs at boot, before login) ──
+echo -e "${YELLOW}Step 6: SSH remote access...${NC}"
 
-# Try to find T3 Code or other remote access apps
+SSH_STATUS=$(systemsetup -getremotelogin 2>/dev/null | grep -i "on" && echo "on" || echo "off")
+if echo "$SSH_STATUS" | grep -q "on"; then
+    echo -e "  ${GREEN}✓${NC} SSH already enabled"
+else
+    systemsetup -setremotelogin on 2>/dev/null
+    echo -e "  ${GREEN}✓${NC} SSH enabled"
+fi
+
+# Show the local SSH address
+LOCAL_IP=$(ifconfig en0 2>/dev/null | grep "inet " | awk '{print $2}')
+if [ -z "$LOCAL_IP" ]; then
+    LOCAL_IP=$(ifconfig en1 2>/dev/null | grep "inet " | awk '{print $2}')
+fi
+echo -e "  Local access: ${BOLD}ssh ${REAL_USER}@${LOCAL_IP:-<your-ip>}${NC}"
+echo ""
+echo -e "  ${YELLOW}Why SSH matters:${NC} it starts at boot, before login, before any app."
+echo "  If the enrollment popup blocks the desktop and T3 hasn't loaded,"
+echo "  SSH is still running. Connect from your phone with any SSH app"
+echo "  (Termius, Prompt, etc.) and run:"
+echo "    pkill -f 'Setup Assistant.*ForceMDMEnroll'"
+echo ""
+
+# ── Step 7: T3 Code auto-start (GUI remote access — runs at login) ───
+echo -e "${YELLOW}Step 7: T3 Code auto-start...${NC}"
+
 T3_APP=""
 for app in "/Applications/T3 Code (Nightly).app" "/Applications/T3 Code.app" "/Applications/T3.app"; do
     if [ -d "$app" ]; then
@@ -141,36 +165,89 @@ for app in "/Applications/T3 Code (Nightly).app" "/Applications/T3 Code.app" "/A
 done
 
 if [ -n "$T3_APP" ]; then
-    sudo -u "$REAL_USER" osascript -e "tell application \"System Events\" to make login item at end with properties {path:\"$T3_APP\", hidden:false}" 2>/dev/null || true
-    echo -e "  ${GREEN}✓${NC} $(basename "$T3_APP") added to login items"
+    # Check if already in login items
+    ALREADY=$(sudo -u "$REAL_USER" osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null)
+    if echo "$ALREADY" | grep -qi "T3"; then
+        echo -e "  ${GREEN}✓${NC} $(basename "$T3_APP") already in login items"
+    else
+        sudo -u "$REAL_USER" osascript -e "tell application \"System Events\" to make login item at end with properties {path:\"$T3_APP\", hidden:false}" 2>/dev/null || true
+        echo -e "  ${GREEN}✓${NC} $(basename "$T3_APP") added to login items"
+    fi
 else
-    echo "  No T3 Code app found — add your remote access app to login items manually"
+    echo "  T3 Code not found — install it or add your remote access app manually"
 fi
 echo ""
 
-# ── Step 7: Verify ────────────────────────────────────────────────────
-echo -e "${YELLOW}Step 7: Verifying...${NC}"
+# ── Step 8: Cloudflare Tunnel (optional — remote access from anywhere) ─
+echo -e "${YELLOW}Step 8: Cloudflare Tunnel (optional)...${NC}"
+
+if command -v cloudflared >/dev/null 2>&1; then
+    echo -e "  ${GREEN}✓${NC} cloudflared is installed"
+    if pgrep -qf cloudflared 2>/dev/null; then
+        echo -e "  ${GREEN}✓${NC} cloudflared tunnel is running"
+    else
+        echo "  cloudflared is installed but no tunnel is running"
+    fi
+    echo ""
+    echo "  To expose SSH through Cloudflare (access from anywhere):"
+    echo "    1. Create a tunnel: cloudflared tunnel create dep-fix-ssh"
+    echo "    2. Add SSH route:   cloudflared tunnel route dns dep-fix-ssh ssh.yourdomain.com"
+    echo "    3. Create config at ~/.cloudflared/config.yml:"
+    echo "         tunnel: dep-fix-ssh"
+    echo "         ingress:"
+    echo "           - hostname: ssh.yourdomain.com"
+    echo "             service: ssh://localhost:22"
+    echo "           - service: http_status:404"
+    echo "    4. Run: cloudflared tunnel run dep-fix-ssh"
+    echo ""
+    echo "  Then from anywhere: ssh -o ProxyCommand='cloudflared access ssh --hostname ssh.yourdomain.com' ${REAL_USER}@ssh.yourdomain.com"
+else
+    echo "  cloudflared not installed (optional — SSH on local network works without it)"
+    echo "  Install: brew install cloudflare/cloudflare/cloudflared"
+fi
 echo ""
 
-echo -n "  DNS blocks: "
+# ── Step 9: Verify ────────────────────────────────────────────────────
+echo -e "${YELLOW}Step 9: Verifying everything...${NC}"
+echo ""
+
+echo -e "  ${BOLD}DEP Protection:${NC}"
+echo -n "    DNS blocks: "
 count=$(grep -c "0.0.0.0" /etc/hosts)
 echo -e "${GREEN}$count domains${NC}"
 
-echo -n "  mdmclient prefs: "
+echo -n "    mdmclient prefs: "
 defaults read /Library/Preferences/com.apple.mdmclient DEPNagDisabled 2>/dev/null | grep -q 1 && echo -e "${GREEN}set${NC}" || echo -e "${RED}not set${NC}"
 
-echo -n "  Boot daemon: "
+echo -n "    Boot daemon: "
 launchctl list 2>/dev/null | grep -q kill-dep-nag-boot && echo -e "${GREEN}running${NC}" || echo -e "${YELLOW}loaded (starts on next boot)${NC}"
 
-echo -n "  User agent: "
+echo -n "    User agent: "
 sudo -u "$REAL_USER" launchctl list 2>/dev/null | grep -q "com.n9rx.kill-dep-nag" && echo -e "${GREEN}running${NC}" || echo -e "${YELLOW}loaded (starts on next login)${NC}"
 
-echo -n "  Enrollment: "
+echo -n "    Enrollment: "
 profiles status -type enrollment 2>&1 | tr '\n' ' '
 echo ""
 
 echo ""
+echo -e "  ${BOLD}Remote Access (3 layers):${NC}"
+echo -n "    SSH (boot-level):      "
+launchctl list 2>/dev/null | grep -q openssh && echo -e "${GREEN}enabled${NC}" || echo -e "${RED}not enabled${NC}"
+
+echo -n "    T3 Code (login-level): "
+sudo -u "$REAL_USER" osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null | grep -qi "T3" && echo -e "${GREEN}in login items${NC}" || echo -e "${YELLOW}not found${NC}"
+
+echo -n "    Cloudflare (anywhere): "
+pgrep -qf cloudflared && echo -e "${GREEN}tunnel running${NC}" || echo -e "${YELLOW}not running (optional)${NC}"
+
+echo ""
+echo ""
 echo -e "${GREEN}${BOLD}=== Live OS setup complete ===${NC}"
+echo ""
+echo -e "  ${BOLD}Remote access priority:${NC}"
+echo "    1. SSH    — always works, even if desktop is blocked (boot-level)"
+echo "    2. T3     — full Claude AI access from phone (login-level)"
+echo "    3. Cloudflare — SSH from anywhere, not just local network (optional)"
 echo ""
 echo "  Next step: boot into Recovery Mode and run:"
 echo ""
