@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fix DEP Enrollment Nag v4 — Recovery Mode
+# Fix DEP Enrollment Nag v5 — Recovery Mode
 # Correctly targets the DATA volume (not Recovery/Base System).
 # Uses system immutable flags (schg) so the OS cannot undo the fix.
 #
